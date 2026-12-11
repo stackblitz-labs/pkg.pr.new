@@ -148,7 +148,9 @@ function formatBuiltFromNote(
   if (!builtFrom.baseRef) {
     return `\n_built from ${built}_`;
   }
-  return `\n_built from ${built} (merge of <code>${abbreviateCommitHash(labelledSha)}</code> into <code>${builtFrom.baseRef}</code>)_`;
+  // "this commit" is the sha already printed on the commit line. Repeating
+  // that hash here reads as if the commit and the merge were the same thing.
+  return `\n_built from ${built} (this commit merged into <code>${builtFrom.baseRef}</code>)_`;
 }
 
 function generateTemplatesStr(templates: Record<string, string>) {
