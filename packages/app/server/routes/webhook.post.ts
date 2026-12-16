@@ -65,6 +65,7 @@ export default eventHandler(async (event) => {
         repo,
         sha: payload.workflow_run.head_sha,
         ref: isPullRequest ? `${prNumber}` : headBranch!,
+        eventName: payload.workflow_run.event,
         headBranch:
           isPullRequest && isHeadOnUpstream && headBranch ? headBranch : null,
       };

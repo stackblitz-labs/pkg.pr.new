@@ -1,5 +1,7 @@
 import ezSpawn from "@jsdevtools/ez-spawn";
 import { simulation } from "@simulacrum/github-api-simulator";
+import { hash } from "ohash";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -45,6 +47,65 @@ function getPublishEnv(payload: any, pr?: { payload: { number: number } }) {
   })
     .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
     .join(" ");
+}
+
+function workflowKey(payload: any) {
+  const [owner, repo] = payload.repository.full_name.split("/");
+  return hash({
+    owner,
+    repo,
+    run: payload.workflow_run.id,
+    attempt: payload.workflow_run.run_attempt,
+    actor: payload.workflow_run.actor.id,
+  });
+}
+
+async function postWorkflowForPublish(
+  event: string,
+  payload: any,
+  prPayload?: any,
+) {
+  if (prPayload) {
+    const prResponse = await worker.fetch("/webhook", {
+      method: "POST",
+      headers: {
+        "x-github-delivery": crypto.randomUUID(),
+        "x-github-event": "pull_request",
+      },
+      body: JSON.stringify(prPayload),
+    });
+    expect(await prResponse.json()).toEqual({ ok: true });
+  }
+  const workflowResponse = await worker.fetch("/webhook", {
+    method: "POST",
+    headers: {
+      "x-github-delivery": crypto.randomUUID(),
+      "x-github-event": event,
+    },
+    body: JSON.stringify(payload),
+  });
+  expect(await workflowResponse.json()).toEqual({ ok: true });
+}
+
+async function publishFixturePackage(payload: any, opts?: { shaOverride?: string }) {
+  const bytes = new TextEncoder().encode(`fixture-${Math.random()}`);
+  const formData = new FormData();
+  formData.append("package:fixture-pkg", new Blob([bytes]), "fixture-pkg.tgz");
+
+  const response = await worker.fetch("/publish", {
+    method: "POST",
+    headers: {
+      "sb-key": workflowKey(payload),
+      "sb-run-id": String(payload.workflow_run.id),
+      "sb-shasums": JSON.stringify({
+        "fixture-pkg": createHash("sha1").update(bytes).digest("hex"),
+      }),
+      ...(opts?.shaOverride ? { "sb-sha": opts.shaOverride } : {}),
+    },
+    body: formData,
+  });
+
+  return response;
 }
 
 beforeAll(async () => {
@@ -205,18 +266,19 @@ describe.sequential.each([
     expect(tarballName).toBeDefined();
     const tarballPath = path.join(tarballDir, tarballName!);
 
-    const publishResult = await ezSpawn.async(
-      `pnpm cross-env ${env} pnpm -w pkg-pr-new publish ${JSON.stringify(tarballPath)}`,
-      [],
-      {
-        stdio: "overlapped",
-        shell: true,
-      },
-    );
+    const publishResult = await ezSpawn
+      .async(
+        `pnpm cross-env ${env} pnpm -w pkg-pr-new publish ${JSON.stringify(tarballPath)}`,
+        [],
+        {
+          stdio: "overlapped",
+          shell: true,
+        },
+      )
+      .catch((error_) => error_);
 
-    expect(publishResult.status).toBe(0);
-    expect(publishResult.stderr).toContain("Your npm packages are published.");
-    expect(publishResult.stderr).toContain("playground-a:");
+    expect(publishResult).toBeInstanceOf(Error);
+    expect(String(publishResult)).toContain("Commit previews are immutable.");
 
     const error = await ezSpawn
       .async(
@@ -234,6 +296,47 @@ describe.sequential.each([
       "cannot mix directory and prebuilt tarball inputs in the same publish",
     );
   }, 60_000);
+
+  it(`rejects sb-sha override on pull_request workflows for ${mode}`, async () => {
+    if (!pr) {
+      return;
+    }
+
+    const workflowPayload = structuredClone(payload);
+    workflowPayload.workflow_run.id += 10_000_000;
+
+    await postWorkflowForPublish(event, workflowPayload, pr.payload);
+
+    const response = await publishFixturePackage(workflowPayload, {
+      shaOverride: gitRevParse,
+    });
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain(
+      "sb-sha override is not allowed for pull_request workflows",
+    );
+  });
+
+  it(`does not allow overwriting existing commit package for ${mode}`, async () => {
+    const firstWorkflowPayload = structuredClone(payload);
+    firstWorkflowPayload.workflow_run.id += 20_000_000;
+    const secondWorkflowPayload = structuredClone(payload);
+    secondWorkflowPayload.workflow_run.id += 20_000_001;
+
+    await postWorkflowForPublish(event, firstWorkflowPayload, pr?.payload);
+    const firstResponse = await publishFixturePackage(firstWorkflowPayload, {
+      shaOverride: pr ? undefined : gitRevParse,
+    });
+    expect(firstResponse.status).toBe(200);
+
+    await postWorkflowForPublish(event, secondWorkflowPayload, pr?.payload);
+    const secondResponse = await publishFixturePackage(secondWorkflowPayload, {
+      shaOverride: pr ? undefined : gitRevParse,
+    });
+    expect(secondResponse.status).toBe(409);
+    expect(await secondResponse.text()).toContain(
+      "Commit previews are immutable.",
+    );
+  });
 
   it(`serves and installs playground-a for ${mode}`, async () => {
     const [owner, repo] = payload.repository.full_name.split("/");

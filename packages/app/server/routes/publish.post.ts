@@ -70,6 +70,15 @@ export default eventHandler(async (event) => {
           message: "Invalid sb-sha: must be a valid hexadecimal SHA",
         });
       }
+      if (
+        workflowData.eventName === "pull_request"
+        && shaOverride !== workflowData.sha
+      ) {
+        throw createError({
+          statusCode: 403,
+          message: "sb-sha override is not allowed for pull_request workflows",
+        });
+      }
       workflowData.sha = shaOverride;
     }
 
@@ -127,15 +136,24 @@ export default eventHandler(async (event) => {
 
     let lastPackageKey: string;
     await Promise.all(
-      packages.map((packageNameWithPrefix, i) => {
+      packages.map(async (packageNameWithPrefix, i) => {
         const packageName = packageNameWithPrefix.slice("package:".length);
         const packageKey = `${baseKey}:${workflowData.sha}:${packageName}`;
+        const objectKey = joinKeys(usePackagesBucket.base, packageKey);
+        const existingObject = await useBinding(event).head(objectKey);
+
+        if (existingObject) {
+          throw createError({
+            statusCode: 409,
+            message: `Package already exists for ${packageName}@${workflowData.sha}. Commit previews are immutable.`,
+          });
+        }
 
         const file = formData.get(packageNameWithPrefix)!;
         if (file instanceof File) {
           lastPackageKey =
             i === packages.length - 1
-              ? joinKeys(usePackagesBucket.base, packageKey)
+              ? objectKey
               : lastPackageKey;
 
           const stream = file.stream();

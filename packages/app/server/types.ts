@@ -3,6 +3,7 @@ export interface WorkflowData {
   repo: string;
   sha: string;
   ref: string;
+  eventName: string;
   headBranch?: string | null;
 }
 
