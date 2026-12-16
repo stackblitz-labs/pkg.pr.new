@@ -179,10 +179,7 @@ export default eventHandler(async (event) => {
           );
         }
 
-        if (
-          typeof file === "string"
-          && file.startsWith("object:")
-        ) {
+        if (typeof file === "string" && file.startsWith("object:")) {
           // Multipart uploads are completed before /publish; validate that the
           // completed object is exactly the expected immutable key.
           const completedObjectKey = file.slice("object:".length);
