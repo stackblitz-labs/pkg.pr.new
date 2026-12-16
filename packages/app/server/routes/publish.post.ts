@@ -73,8 +73,8 @@ export default eventHandler(async (event) => {
         });
       }
       if (
-        workflowData.eventName === "pull_request"
-        && shaOverride !== workflowData.sha
+        workflowData.eventName === "pull_request" &&
+        shaOverride !== workflowData.sha
       ) {
         throw createError({
           statusCode: 403,
@@ -164,9 +164,7 @@ export default eventHandler(async (event) => {
         const file = formData.get(packageNameWithPrefix)!;
         if (file instanceof File) {
           lastPackageKey =
-            i === packages.length - 1
-              ? objectKey
-              : lastPackageKey;
+            i === packages.length - 1 ? objectKey : lastPackageKey;
 
           const stream = file.stream();
           return setItemStream(

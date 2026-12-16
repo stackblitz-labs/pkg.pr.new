@@ -87,7 +87,10 @@ async function postWorkflowForPublish(
   expect(await workflowResponse.json()).toEqual({ ok: true });
 }
 
-async function publishFixturePackage(payload: any, opts?: { shaOverride?: string }) {
+async function publishFixturePackage(
+  payload: any,
+  opts?: { shaOverride?: string },
+) {
   const bytes = new TextEncoder().encode(`fixture-${Math.random()}`);
   const formData = new FormData();
   formData.append("package:fixture-pkg", new Blob([bytes]), "fixture-pkg.tgz");

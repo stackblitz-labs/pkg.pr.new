@@ -47,8 +47,8 @@ export default eventHandler(async (event) => {
       });
     }
     if (
-      workflowData.eventName === "pull_request"
-      && shaOverride !== workflowData.sha
+      workflowData.eventName === "pull_request" &&
+      shaOverride !== workflowData.sha
     ) {
       throw createError({
         statusCode: 403,
