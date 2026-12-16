@@ -1,0 +1,12 @@
+diff --git a/dist/chunks/module-main.mjs b/dist/chunks/module-main.mjs
+--- a/dist/chunks/module-main.mjs
++++ b/dist/chunks/module-main.mjs
+@@ -14,7 +14,7 @@
+ import { createBirpcGroup } from 'birpc';
+ import { stringify, parse as parse$1 } from 'flatted';
+ import { startSubprocess } from '@nuxt/devtools-kit';
+-import Git from 'simple-git';
++import { simpleGit as Git } from 'simple-git';
+ import { glob } from 'tinyglobby';
+ import { imageMeta } from 'image-meta';
+ import { debounce } from 'perfect-debounce';
