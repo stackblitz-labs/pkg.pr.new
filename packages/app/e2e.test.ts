@@ -89,11 +89,16 @@ async function postWorkflowForPublish(
 
 async function publishFixturePackage(
   payload: any,
-  opts?: { shaOverride?: string },
+  opts?: { shaOverride?: string; packageName?: string },
 ) {
+  const packageName = opts?.packageName ?? "fixture-pkg";
   const bytes = new TextEncoder().encode(`fixture-${Math.random()}`);
   const formData = new FormData();
-  formData.append("package:fixture-pkg", new Blob([bytes]), "fixture-pkg.tgz");
+  formData.append(
+    `package:${packageName}`,
+    new Blob([bytes]),
+    `${packageName}.tgz`,
+  );
 
   const response = await worker.fetch("/publish", {
     method: "POST",
@@ -101,7 +106,7 @@ async function publishFixturePackage(
       "sb-key": workflowKey(payload),
       "sb-run-id": String(payload.workflow_run.id),
       "sb-shasums": JSON.stringify({
-        "fixture-pkg": createHash("sha1").update(bytes).digest("hex"),
+        [packageName]: createHash("sha1").update(bytes).digest("hex"),
       }),
       ...(opts?.shaOverride ? { "sb-sha": opts.shaOverride } : {}),
     },
@@ -443,6 +448,41 @@ describe.sequential.each([
       "playground-b installed successfully!",
     );
   }, 20_000);
+});
+
+describe("compact hash disambiguation", () => {
+  it("rejects ambiguous compact hash prefixes", async () => {
+    const payloadA = structuredClone(pushWorkflowRunInProgressFixture.payload);
+    const payloadB = structuredClone(pushWorkflowRunInProgressFixture.payload);
+    payloadA.workflow_run.id += 30_000_000;
+    payloadB.workflow_run.id += 30_000_001;
+
+    const sharedPrefix = "cafebabe";
+    const shaA = `${sharedPrefix}${"1".repeat(32)}`;
+    const shaB = `${sharedPrefix}${"2".repeat(32)}`;
+    const packageName = "fixture-pkg-ambiguous";
+
+    await postWorkflowForPublish("workflow_run", payloadA);
+    const firstPublish = await publishFixturePackage(payloadA, {
+      shaOverride: shaA,
+      packageName,
+    });
+    expect(firstPublish.status).toBe(200);
+
+    await postWorkflowForPublish("workflow_run", payloadB);
+    const secondPublish = await publishFixturePackage(payloadB, {
+      shaOverride: shaB,
+      packageName,
+    });
+    expect(secondPublish.status).toBe(200);
+
+    const [owner, repo] = payloadA.repository.full_name.split("/");
+    const response = await worker.fetch(
+      `/${owner}/${repo}/${packageName}@${sharedPrefix}`,
+    );
+    expect(response.status).toBe(409);
+    expect(await response.text()).toContain("Ambiguous compact hash prefix");
+  });
 });
 
 describe("URL resolution", () => {
