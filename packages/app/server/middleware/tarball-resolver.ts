@@ -131,8 +131,7 @@ export default eventHandler(async (event) => {
     if (candidateHashes.size > 1) {
       throw createError({
         statusCode: 409,
-        message:
-          "Ambiguous compact hash prefix. Use full commit SHA.",
+        message: "Ambiguous compact hash prefix. Use full commit SHA.",
       });
     }
   }
