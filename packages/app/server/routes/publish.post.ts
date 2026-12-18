@@ -72,6 +72,15 @@ export default eventHandler(async (event) => {
           message: "Invalid sb-sha: must be a valid hexadecimal SHA",
         });
       }
+      if (
+        workflowData.eventName === "pull_request" &&
+        shaOverride !== workflowData.sha
+      ) {
+        throw createError({
+          statusCode: 403,
+          message: "sb-sha override is not allowed for pull_request workflows",
+        });
+      }
       workflowData.sha = shaOverride;
     }
 
@@ -132,6 +141,7 @@ export default eventHandler(async (event) => {
     }
 
     const baseKey = `${workflowData.owner}:${workflowData.repo}`;
+    const binding = useBinding(event);
 
     const cursorKey = `${baseKey}:${workflowData.ref}`;
 
@@ -139,16 +149,23 @@ export default eventHandler(async (event) => {
 
     let lastPackageKey: string;
     await Promise.all(
-      packages.map((packageNameWithPrefix, i) => {
+      packages.map(async (packageNameWithPrefix, i) => {
         const packageName = packageNameWithPrefix.slice("package:".length);
         const packageKey = `${baseKey}:${workflowData.sha}:${packageName}`;
+        const objectKey = joinKeys(usePackagesBucket.base, packageKey);
 
         const file = formData.get(packageNameWithPrefix)!;
         if (file instanceof File) {
+          const existingObject = await binding.head(objectKey);
+
+          if (existingObject) {
+            throw createError({
+              statusCode: 409,
+              message: `Package already exists for ${packageName}@${workflowData.sha}. Commit previews are immutable.`,
+            });
+          }
           lastPackageKey =
-            i === packages.length - 1
-              ? joinKeys(usePackagesBucket.base, packageKey)
-              : lastPackageKey;
+            i === packages.length - 1 ? objectKey : lastPackageKey;
 
           const stream = file.stream();
           return setItemStream(
@@ -161,7 +178,35 @@ export default eventHandler(async (event) => {
             },
           );
         }
-        return null;
+
+        if (typeof file === "string" && file.startsWith("object:")) {
+          // Multipart uploads are completed before /publish; validate that the
+          // completed object is exactly the expected immutable key.
+          const completedObjectKey = file.slice("object:".length);
+          if (completedObjectKey !== objectKey) {
+            throw createError({
+              statusCode: 400,
+              message: `Invalid multipart object key for ${packageName}`,
+            });
+          }
+
+          const existingObject = await binding.head(objectKey);
+          if (!existingObject) {
+            throw createError({
+              statusCode: 400,
+              message: `Missing completed multipart object for ${packageName}`,
+            });
+          }
+
+          lastPackageKey =
+            i === packages.length - 1 ? objectKey : lastPackageKey;
+          return null;
+        }
+
+        throw createError({
+          statusCode: 400,
+          message: `Invalid package payload for ${packageName}`,
+        });
       }),
     );
 

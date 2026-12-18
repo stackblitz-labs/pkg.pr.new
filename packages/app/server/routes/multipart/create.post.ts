@@ -46,6 +46,15 @@ export default eventHandler(async (event) => {
         message: "Invalid sb-sha: must be a valid hexadecimal SHA",
       });
     }
+    if (
+      workflowData.eventName === "pull_request" &&
+      shaOverride !== workflowData.sha
+    ) {
+      throw createError({
+        statusCode: 403,
+        message: "sb-sha override is not allowed for pull_request workflows",
+      });
+    }
     workflowData.sha = shaOverride;
   }
 
@@ -55,6 +64,13 @@ export default eventHandler(async (event) => {
   const packageKey = `${base}:${packageName}`;
 
   const key = joinKeys(usePackagesBucket.base, packageKey);
+  const existingObject = await binding.head(key);
+  if (existingObject) {
+    throw createError({
+      statusCode: 409,
+      message: `Package already exists for ${packageName}@${workflowData.sha}. Commit previews are immutable.`,
+    });
+  }
   const upload = await binding.createMultipartUpload(key);
 
   return {

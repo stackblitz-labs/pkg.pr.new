@@ -8,6 +8,7 @@ import { normalizeKey } from "unstorage";
 
 const RESERVED_ROUTES = new Set(["api", "~"]);
 const ALLOWED_METHODS = new Set(["GET", "HEAD"]);
+const gitHashPrefixRegex = /^[\da-f]+$/i;
 
 export default eventHandler(async (event) => {
   let decodedPath: string;
@@ -80,6 +81,8 @@ export default eventHandler(async (event) => {
   }
 
   const isFullGitHash = isValidGitHash(refOrSha);
+  const isCompactHashPrefix =
+    !isFullGitHash && gitHashPrefixRegex.test(refOrSha);
   if (!isFullGitHash) {
     const cursorBucket = useCursorsBucket(event);
     const cursorKey = `${owner}:${repo}:${refOrSha}`;
@@ -101,16 +104,39 @@ export default eventHandler(async (event) => {
   const binding = useBinding(event);
   const { objects } = await binding.list({ prefix });
 
-  const packageMetadata = objects.find(({ key }) => {
+  const packageCandidates = objects.filter(({ key }) => {
     // bucket:package:stackblitz-labs:pkg.pr.new:ded05e838c418096e5dd77a29101c8af9e73daea:playground-b
     if (!key.endsWith(normalizedPkgName)) return false;
 
     // ...:playground-b
     const remainder = key.slice(prefix.length);
     const colonIdx = remainder.indexOf(":");
+    if (colonIdx === -1) return false;
 
     return remainder.slice(colonIdx + 1) === normalizedPkgName;
   });
+
+  if (isCompactHashPrefix) {
+    const basePrefix = `${usePackagesBucket.base}:${owner}:${repo}:`;
+    const candidateHashes = new Set<string>();
+
+    for (const { key } of packageCandidates) {
+      if (!key.startsWith(basePrefix)) continue;
+      const remainder = key.slice(basePrefix.length);
+      const hashEnd = remainder.indexOf(":");
+      if (hashEnd === -1) continue;
+      candidateHashes.add(remainder.slice(0, hashEnd));
+    }
+
+    if (candidateHashes.size > 1) {
+      throw createError({
+        statusCode: 409,
+        message: "Ambiguous compact hash prefix. Use full commit SHA.",
+      });
+    }
+  }
+
+  const packageMetadata = packageCandidates[0];
 
   if (!packageMetadata) {
     throw createError({
