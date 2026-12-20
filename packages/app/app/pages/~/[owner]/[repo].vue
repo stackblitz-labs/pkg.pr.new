@@ -1,16 +1,16 @@
 <script setup lang="ts">
-import { computed } from "vue";
-
 definePageMeta({
   name: "repo:details",
+  path: "/~/:owner/:repo/:sha?",
+  key: (route) => `/~/${route.params.owner}/${route.params.repo}`,
 });
 
 const route = useRoute();
 const { data } = await useFetch("/api/repo", {
-  query: computed(() => ({
+  query: {
     owner: route.params.owner,
     repo: route.params.repo,
-  })),
+  },
 });
 
 if (!data.value) {
@@ -106,6 +106,11 @@ defineOgImageComponent("Repo", {
       :owner="repository.owner.login"
       :repo="repository.name"
       :withDev="route.params.withDev === 'true'"
+      :initialSha="
+        typeof route.params.sha === 'string' && route.params.sha
+          ? route.params.sha
+          : undefined
+      "
     />
   </div>
 </template>

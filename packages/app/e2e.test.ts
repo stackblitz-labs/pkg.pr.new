@@ -485,6 +485,69 @@ describe("compact hash disambiguation", () => {
   });
 });
 
+describe("commit page and API", () => {
+  it("serves commit metadata and SSR page for full and abbreviated SHAs, and handles missing or ambiguous SHAs", async () => {
+    const payload = structuredClone(pushWorkflowRunInProgressFixture.payload);
+    payload.workflow_run.id += 40_000_000;
+    const sha = `feedface${"a".repeat(32)}`;
+    const packageName = "fixture-commit-page-pkg";
+
+    await postWorkflowForPublish("workflow_run", payload);
+    const publishResponse = await publishFixturePackage(payload, {
+      shaOverride: sha,
+      packageName,
+    });
+    expect(publishResponse.status).toBe(200);
+
+    const [owner, repo] = payload.repository.full_name.split("/");
+
+    const fullApiRes = await worker.fetch(
+      `/api/repo/commit?owner=${owner}&repo=${repo}&sha=${sha}`,
+    );
+    expect(fullApiRes.status).toBe(200);
+    const fullApiData = (await fullApiRes.json()) as {
+      owner: string;
+      repo: string;
+      commit: { oid: string; packages: Array<{ name: string }> };
+    };
+    expect(fullApiData.owner).toBe(owner);
+    expect(fullApiData.repo).toBe(repo);
+    expect(fullApiData.commit.oid).toBe(sha);
+    expect(fullApiData.commit.packages.map((p) => p.name)).toContain(
+      packageName,
+    );
+
+    const shortApiRes = await worker.fetch(
+      `/api/repo/commit?owner=${owner}&repo=${repo}&sha=${sha.slice(0, 8)}`,
+    );
+    expect(shortApiRes.status).toBe(200);
+    const shortApiData = (await shortApiRes.json()) as {
+      commit: { oid: string };
+    };
+    expect(shortApiData.commit.oid).toBe(sha);
+
+    const ambiguousApiRes = await worker.fetch(
+      `/api/repo/commit?owner=${owner}&repo=${repo}&sha=cafebabe`,
+    );
+    expect(ambiguousApiRes.status).toBe(409);
+
+    const notFoundApiRes = await worker.fetch(
+      `/api/repo/commit?owner=${owner}&repo=${repo}&sha=deadbeef`,
+    );
+    expect(notFoundApiRes.status).toBe(404);
+
+    const pageRes = await worker.fetch(`/~/${owner}/${repo}/${sha}`);
+    expect(pageRes.status).toBe(200);
+    const pageHtml = await pageRes.text();
+    expect(pageHtml).toContain(`${owner}`);
+    expect(pageHtml).toContain(`${repo}`);
+
+    const notFoundPageRes = await worker.fetch(`/~/${owner}/${repo}/deadbeef`);
+    expect(notFoundPageRes.status).toBe(200);
+    expect(await notFoundPageRes.text()).toContain(`${repo}`);
+  });
+});
+
 describe("URL resolution", () => {
   describe("standard packages", () => {
     it.each([
