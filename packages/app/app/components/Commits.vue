@@ -1,27 +1,36 @@
 <script lang="ts" setup>
+import type { PackageManager } from "@pkg-pr-new/utils";
+import type { HighlighterCore } from "shiki/core";
+import type {
+  CommitPackage,
+  CommitRelease,
+  CommitResponse,
+} from "../../shared/types";
 import bash from "@shikijs/langs/bash";
 import githubDark from "@shikijs/themes/github-dark";
 import githubLight from "@shikijs/themes/github-light";
-import { createHighlighterCoreSync, type HighlighterCore } from "shiki/core";
+import { installCommands } from "@pkg-pr-new/utils";
+import { createHighlighterCoreSync } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
 
-interface PackageInfo {
-  name: string;
-  installUrl: string;
-  isOnNpm: boolean;
+interface CommitNode extends Omit<CommitRelease, "packages"> {
+  statusCheckRollup?: {
+    id: string;
+    state: string;
+    contexts: {
+      nodes: Array<{
+        id: string;
+        status: string;
+        name: string;
+        title: string;
+        summary: string;
+        packages: CommitPackage[];
+        detailsUrl: string;
+        url: string;
+      }>;
+    };
+  };
 }
-
-type PackageManager = "npm" | "yarn" | "pnpm" | "bun" | "upm" | "nub";
-
-const packageManagers: PackageManager[] = [
-  "npm",
-  "yarn",
-  "pnpm",
-  "bun",
-  "upm",
-  "nub",
-];
-const selectedPackageManager = ref<PackageManager>("npm");
 
 interface RepoCommitsResponse {
   id: string;
@@ -29,7 +38,7 @@ interface RepoCommitsResponse {
   target: {
     id: string;
     history: {
-      nodes: any[];
+      nodes: CommitNode[];
       pageInfo: {
         hasNextPage: boolean;
         endCursor: string | null;
@@ -42,13 +51,26 @@ interface RepoCommitsResponse {
   };
 }
 
+const packageManagers: PackageManager[] = [
+  "npm",
+  "yarn",
+  "pnpm",
+  "bun",
+  "upm",
+  "nub",
+];
+const selectedPackageManager = ref<PackageManager>("npm");
+
 const props = defineProps<{
   owner: string;
   repo: string;
   withDev: boolean;
+  initialSha?: string;
 }>();
 
 const requestFetch = useRequestFetch();
+const route = useRoute();
+const router = useRouter();
 
 function createEmptyBranch(): RepoCommitsResponse {
   return {
@@ -110,20 +132,123 @@ const commitsWithRelease = computed(() =>
         (context: { name: string }) => context.name === "Continuous Releases",
       ),
     )
-    .map((commit) => ({
-      ...commit,
-      release: commit.statusCheckRollup.contexts.nodes.find(
+    .map((commit) => {
+      const release = commit.statusCheckRollup!.contexts.nodes.find(
         (context: { name: string }) => context.name === "Continuous Releases",
-      )!,
-    })),
+      )!;
+      return {
+        ...commit,
+        release,
+        packages: release.packages,
+      };
+    }),
 );
 
-const selectedCommit = shallowRef<
-  (typeof commitsWithRelease.value)[number] | null
->(null);
+const selectedCommit = shallowRef<CommitRelease | null>(null);
+const selectedSha = ref<string | null>(props.initialSha ?? null);
+const selectedCommitLoading = ref(!!props.initialSha);
+const selectedCommitError = ref<"not_found" | "ambiguous" | null>(null);
+let activeLookupId = 0;
+let initialShaResolved = !props.initialSha;
+
+const slideoverOpen = computed(
+  () =>
+    !!selectedCommit.value ||
+    selectedCommitLoading.value ||
+    !!selectedCommitError.value,
+);
+
+function updateUrlSha(sha: string | null) {
+  const currentSha =
+    typeof route.params.sha === "string" && route.params.sha
+      ? route.params.sha
+      : null;
+  if (currentSha === sha) return;
+  router.replace({
+    name: "repo:details",
+    params: {
+      owner: props.owner,
+      repo: props.repo,
+      sha: sha ?? "",
+    },
+    query: route.query,
+    hash: route.hash,
+  });
+}
+
+function selectCommit(commit: CommitRelease) {
+  initialShaResolved = true;
+  activeLookupId += 1;
+  selectedCommitLoading.value = false;
+  selectedCommitError.value = null;
+  selectedSha.value = commit.oid;
+  selectedCommit.value = commit;
+  updateUrlSha(commit.oid);
+}
 
 function closeSelectedCommit() {
+  initialShaResolved = true;
+  activeLookupId += 1;
   selectedCommit.value = null;
+  selectedSha.value = null;
+  selectedCommitLoading.value = false;
+  selectedCommitError.value = null;
+  updateUrlSha(null);
+}
+
+function findLoadedCommitBySha(sha: string): CommitRelease | null {
+  const exact = commitsWithRelease.value.find((commit) => commit.oid === sha);
+  if (exact) return exact;
+  const prefixMatches = commitsWithRelease.value.filter((commit) =>
+    commit.oid.startsWith(sha),
+  );
+  return prefixMatches.length === 1 ? prefixMatches[0]! : null;
+}
+
+async function resolveInitialSha() {
+  if (initialShaResolved || !props.initialSha) return;
+  initialShaResolved = true;
+
+  const existing = findLoadedCommitBySha(props.initialSha);
+  if (existing) {
+    activeLookupId += 1;
+    selectedCommitLoading.value = false;
+    selectedCommitError.value = null;
+    selectedSha.value = existing.oid;
+    selectedCommit.value = existing;
+    return;
+  }
+
+  await loadCommitBySha(props.initialSha);
+}
+
+async function loadCommitBySha(sha: string) {
+  const lookupId = ++activeLookupId;
+  selectedSha.value = sha;
+  selectedCommitError.value = null;
+  selectedCommit.value = null;
+  selectedCommitLoading.value = true;
+
+  try {
+    const result = await $fetch<CommitResponse>("/api/repo/commit", {
+      query: {
+        owner: props.owner,
+        repo: props.repo,
+        sha,
+      },
+    });
+    if (lookupId !== activeLookupId) return;
+    selectedCommit.value = result.commit;
+  } catch (error) {
+    if (lookupId !== activeLookupId) return;
+    const err = error as { statusCode?: number; status?: number };
+    const status = err.statusCode ?? err.status;
+    selectedCommitError.value = status === 409 ? "ambiguous" : "not_found";
+  } finally {
+    if (lookupId === activeLookupId) {
+      selectedCommitLoading.value = false;
+    }
+  }
 }
 
 let shiki: HighlighterCore | null = null;
@@ -131,24 +256,20 @@ const colorMode = useColorMode();
 
 const highlightCache = new Map<string, string>();
 
-function getInstallCommand(pkg: PackageInfo) {
+function getInstallCommand(pkg: CommitPackage) {
   const descriptor =
     selectedPackageManager.value === "yarn"
       ? `${pkg.name}@${pkg.installUrl}.tgz`
       : pkg.installUrl;
-  const installCommand: Record<PackageManager, string> = {
-    npm: "npm i",
-    yarn: "yarn add",
-    pnpm: "pnpm add",
-    bun: "bun add",
-    upm: "upm add",
-    nub: "nub add",
-  };
 
-  return `${installCommand[selectedPackageManager.value]} ${descriptor}${props.withDev ? " -D" : ""}`;
+  return `${installCommands[selectedPackageManager.value]} ${descriptor}${props.withDev ? " -D" : ""}`;
 }
 
-function highlightInstallCommand(pkg: PackageInfo) {
+function getTarballUrl(pkg: CommitPackage) {
+  return `${pkg.installUrl}.tgz`;
+}
+
+function highlightInstallCommand(pkg: CommitPackage) {
   const code = getInstallCommand(pkg);
   if (!shiki) return "";
   const theme = colorMode.value === "dark" ? "github-dark" : "github-light";
@@ -168,7 +289,20 @@ onBeforeMount(() => {
   });
 });
 
+watch(pending, (isPending) => {
+  if (!isPending && !initialShaResolved) {
+    resolveInitialSha();
+  }
+});
+
+onMounted(() => {
+  if (props.initialSha && !pending.value) {
+    resolveInitialSha();
+  }
+});
+
 onBeforeUnmount(() => {
+  if (copyTimeoutId) clearTimeout(copyTimeoutId);
   shiki?.dispose();
   shiki = null;
 });
@@ -176,7 +310,7 @@ onBeforeUnmount(() => {
 const copiedPackage = ref<string | null>(null);
 let copyTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
-function copyInstallCommand(pkg: PackageInfo) {
+function copyInstallCommand(pkg: CommitPackage) {
   navigator.clipboard?.writeText(getInstallCommand(pkg));
   copiedPackage.value = `${selectedPackageManager.value}:${pkg.name}`;
   if (copyTimeoutId) clearTimeout(copyTimeoutId);
@@ -273,10 +407,10 @@ async function goPrevPage() {
         :key="commit.id"
         class="px-3 py-3 @2xl:px-4 @2xl:py-2 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg cursor-pointer"
         :class="{
-          'bg-gray-100 dark:bg-gray-800': selectedCommit === commit,
+          'bg-gray-100 dark:bg-gray-800': selectedCommit?.oid === commit.oid,
         }"
         aria-role="button"
-        @click="selectedCommit = commit"
+        @click="selectCommit(commit)"
       >
         <div
           class="flex min-w-0 flex-col gap-2 @2xl:flex-row @2xl:items-center @2xl:gap-2"
@@ -403,49 +537,168 @@ async function goPrevPage() {
 
     <!-- Commit sidepane -->
     <USlideover
-      :open="!!selectedCommit"
+      :open="slideoverOpen"
       :ui="{
         content: 'w-full max-w-[800px]',
       }"
-      @update:open="closeSelectedCommit"
+      @update:open="
+        (open) => {
+          if (!open) closeSelectedCommit();
+        }
+      "
     >
       <template #content>
         <div
-          v-if="selectedCommit"
-          class="@container min-w-0 max-w-full p-4 flex flex-col items-stretch gap-4 overflow-auto"
+          v-if="selectedCommitLoading"
+          class="flex flex-col items-center justify-center gap-3 p-12"
         >
-          <div
-            class="grid min-w-0 grid-cols-[auto_auto_minmax(0,1fr)] items-center gap-x-2 gap-y-2 @lg:flex @lg:flex-nowrap @lg:items-center"
-          >
+          <UIcon
+            name="i-ph-spinner-gap"
+            class="animate-spin text-2xl opacity-70"
+          />
+          <p class="text-sm opacity-60 font-mono">{{ selectedSha }}</p>
+        </div>
+
+        <div
+          v-else-if="selectedCommitError"
+          class="min-w-0 max-w-full p-4 flex flex-col gap-4"
+        >
+          <div class="flex items-center gap-2">
             <UButton
               icon="ph-x"
               color="neutral"
               variant="subtle"
               size="sm"
-              class="mr-2 shrink-0 max-lg:min-h-11 max-lg:min-w-11"
+              aria-label="Close commit details"
+              class="shrink-0 max-lg:min-h-11 max-lg:min-w-11"
               @click="closeSelectedCommit"
             />
-
-            <UIcon name="i-ph-git-commit" class="opacity-50 flex-none" />
-            <span class="truncate min-w-0">{{ selectedCommit.message }}</span>
-            <span
-              class="col-span-2 @lg:col-auto opacity-50 flex-none whitespace-nowrap"
-            >
-              {{ useTimeAgo(selectedCommit.authoredDate) }}
+            <span class="font-mono text-sm opacity-60 truncate">
+              {{ selectedSha }}
             </span>
-            <span class="hidden @lg:block @lg:flex-1" />
-            <UButton
-              :to="selectedCommit.url"
-              target="_blank"
-              color="neutral"
-              variant="subtle"
-              size="sm"
-              aria-label="View Commit"
-              class="shrink-0 justify-self-end max-lg:min-h-11"
-              @click.stop
+          </div>
+
+          <div
+            class="flex flex-col items-center gap-3 border border-gray-100 dark:border-gray-800 rounded-xl p-6 sm:p-8"
+          >
+            <UIcon
+              :name="
+                selectedCommitError === 'ambiguous'
+                  ? 'i-ph-warning-circle'
+                  : 'i-ph-git-commit'
+              "
+              class="text-5xl opacity-50"
+            />
+            <p class="text-center text-lg font-medium">
+              {{
+                selectedCommitError === "ambiguous"
+                  ? "Ambiguous commit SHA"
+                  : "Commit build not found"
+              }}
+            </p>
+            <p class="text-center text-sm text-gray-600 dark:text-gray-400">
+              <template v-if="selectedCommitError === 'ambiguous'">
+                Multiple published commits match
+                <code class="font-mono">{{ selectedSha }}</code
+                >. Use a longer or full commit SHA.
+              </template>
+              <template v-else>
+                No published packages were found for
+                <code class="font-mono">{{ selectedSha }}</code> in
+                <code class="font-mono">{{ owner }}/{{ repo }}</code
+                >.
+              </template>
+            </p>
+          </div>
+        </div>
+
+        <div
+          v-else-if="selectedCommit"
+          class="@container min-w-0 max-w-full p-4 flex flex-col items-stretch gap-4 overflow-auto"
+        >
+          <div class="flex flex-col gap-2 min-w-0">
+            <div
+              class="grid min-w-0 grid-cols-[auto_auto_minmax(0,1fr)] items-center gap-x-2 gap-y-2 @lg:flex @lg:flex-nowrap @lg:items-center"
             >
-              {{ selectedCommit.abbreviatedOid }}
-            </UButton>
+              <UButton
+                icon="ph-x"
+                color="neutral"
+                variant="subtle"
+                size="sm"
+                aria-label="Close commit details"
+                class="mr-2 shrink-0 max-lg:min-h-11 max-lg:min-w-11"
+                @click="closeSelectedCommit"
+              />
+
+              <UIcon name="i-ph-git-commit" class="opacity-50 flex-none" />
+              <span class="truncate min-w-0">{{ selectedCommit.message }}</span>
+              <span
+                class="col-span-2 @lg:col-auto opacity-50 flex-none whitespace-nowrap"
+              >
+                {{ useTimeAgo(selectedCommit.authoredDate) }}
+              </span>
+              <span class="hidden @lg:block @lg:flex-1" />
+              <UButton
+                :to="selectedCommit.url"
+                target="_blank"
+                color="neutral"
+                variant="subtle"
+                size="sm"
+                aria-label="View Commit"
+                class="shrink-0 justify-self-end font-mono max-lg:min-h-11"
+                @click.stop
+              >
+                {{ selectedCommit.abbreviatedOid }}
+              </UButton>
+            </div>
+
+            <div
+              v-if="selectedCommit.author || selectedCommit.branch"
+              class="flex flex-wrap items-center gap-2 text-sm text-gray-600 dark:text-gray-400"
+            >
+              <div
+                v-if="selectedCommit.author"
+                class="inline-flex items-center gap-1.5"
+              >
+                <UAvatar
+                  v-if="selectedCommit.author.avatarUrl"
+                  :src="selectedCommit.author.avatarUrl"
+                  :alt="
+                    selectedCommit.author.login ?? selectedCommit.author.name
+                  "
+                  size="2xs"
+                />
+                <a
+                  v-if="selectedCommit.author.url"
+                  :href="selectedCommit.author.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="hover:text-primary font-medium"
+                >
+                  {{
+                    selectedCommit.author.login ?? selectedCommit.author.name
+                  }}
+                </a>
+                <span v-else class="font-medium">
+                  {{
+                    selectedCommit.author.login ?? selectedCommit.author.name
+                  }}
+                </span>
+              </div>
+              <UButton
+                v-if="selectedCommit.branch"
+                color="neutral"
+                variant="subtle"
+                size="xs"
+                :ui="{
+                  base: 'font-mono pointer-events-none whitespace-nowrap shrink-0 inline-flex items-center',
+                }"
+              >
+                <span class="block max-w-48 truncate whitespace-nowrap">
+                  {{ selectedCommit.branch }}
+                </span>
+              </UButton>
+            </div>
           </div>
 
           <div
@@ -477,7 +730,7 @@ async function goPrevPage() {
               </div>
             </div>
             <div
-              v-for="pkg in selectedCommit.release.packages"
+              v-for="pkg in selectedCommit.packages"
               :key="pkg.name"
               class="relative group min-w-0 max-w-full rounded-lg overflow-hidden border border-gray-200 dark:border-gray-700 shadow-sm"
             >
@@ -489,7 +742,7 @@ async function goPrevPage() {
                 >
                   {{ pkg.name }}
                 </span>
-                <div class="flex items-center gap-1">
+                <div class="flex items-center gap-1 shrink-0">
                   <a
                     v-if="pkg.isOnNpm"
                     :href="`https://npmx.dev/package/${pkg.name}`"
@@ -500,6 +753,17 @@ async function goPrevPage() {
                   >
                     <NpmxLogo class="h-3 w-auto shrink-0" />
                   </a>
+                  <UButton
+                    :to="getTarballUrl(pkg)"
+                    external
+                    download
+                    color="neutral"
+                    variant="ghost"
+                    size="xs"
+                    icon="i-ph-download-simple"
+                    :aria-label="`Download ${pkg.name} tarball`"
+                    class="@max-lg:min-h-11 @max-lg:min-w-11"
+                  />
                   <UButton
                     color="neutral"
                     variant="ghost"

@@ -1,11 +1,13 @@
-import type { H3Event } from "h3";
+import { abbreviateCommitHash } from "@pkg-pr-new/utils";
 import { z } from "zod";
-import { generatePublishUrl } from "../../utils/markdown";
+import { useBinding, usePackagesBucket } from "../../utils/bucket";
 import {
-  useBinding,
-  useCursorsBucket,
-  usePackagesBucket,
-} from "../../utils/bucket";
+  buildPackageInfo,
+  checkPackagesOnNpm,
+  getCommitMetadata,
+  getDefaultBranchInfo,
+  getPublicOrigin,
+} from "../../utils/commits";
 import { useOctokitInstallation } from "../../utils/octokit";
 
 interface ReleaseRow {
@@ -14,35 +16,6 @@ interface ReleaseRow {
   packages: Set<string>;
 }
 
-function encodePackageNameForUrl(packageName: string): string {
-  if (packageName.startsWith("@")) {
-    const slash = packageName.indexOf("/");
-    if (slash > 0) {
-      return `${packageName.slice(0, slash)}/${encodeURIComponent(packageName.slice(slash + 1))}`;
-    }
-  }
-  return encodeURIComponent(packageName);
-}
-
-const isPackageOnNpm = defineCachedFunction(
-  async (packageName: string): Promise<boolean> => {
-    try {
-      const url = `https://registry.npmjs.org/${encodePackageNameForUrl(packageName)}`;
-      const res = await fetch(url, { method: "HEAD" });
-      return res.ok;
-    } catch (err) {
-      console.error(`[isPackageOnNpm] check failed for ${packageName}:`, err);
-      return false;
-    }
-  },
-  {
-    name: "isPackageOnNpm",
-    getKey: (packageName: string) => packageName,
-    maxAge: 60 * 60,
-    swr: true,
-  },
-);
-
 const querySchema = z.object({
   owner: z.string(),
   repo: z.string(),
@@ -50,134 +23,6 @@ const querySchema = z.object({
   page: z.string().optional(),
   per_page: z.string().optional().default("10"),
 });
-
-interface CommitMeta {
-  message: string | null;
-  branch: string | null;
-}
-
-async function getCommitMetadata(
-  installation: Awaited<ReturnType<typeof useOctokitInstallation>>,
-  owner: string,
-  repo: string,
-  shas: string[],
-) {
-  async function fetchCommitMeta(sha: string): Promise<CommitMeta> {
-    let message: string | null = null;
-    let branch: string | null = null;
-
-    try {
-      const { data } = await installation.rest.repos.getCommit({
-        owner,
-        repo,
-        ref: sha,
-      });
-      const rawMessage = data.commit?.message?.trim();
-      const title = rawMessage?.split("\n")[0]?.trim();
-      if (title) {
-        message = title;
-      }
-    } catch {}
-
-    try {
-      const { data } = await installation.request(
-        "GET /repos/{owner}/{repo}/commits/{commit_sha}/branches-where-head",
-        {
-          owner,
-          repo,
-          commit_sha: sha,
-        },
-      );
-      const branchName = (data as Array<{ name?: string }>)[0]?.name?.trim();
-      if (branchName) {
-        branch = branchName;
-      }
-    } catch {}
-
-    if (!branch) {
-      try {
-        const { data } =
-          await installation.rest.repos.listPullRequestsAssociatedWithCommit({
-            owner,
-            repo,
-            commit_sha: sha,
-          });
-        const prBranch = data
-          .slice()
-          .sort(
-            (a, b) =>
-              new Date(b.updated_at ?? 0).getTime() -
-              new Date(a.updated_at ?? 0).getTime(),
-          )[0]?.head?.ref;
-        if (prBranch?.trim()) {
-          branch = prBranch.trim();
-        }
-      } catch {}
-    }
-
-    return {
-      message,
-      branch,
-    };
-  }
-
-  const entries = await Promise.all(
-    shas.map(async (sha) => {
-      const meta = await fetchCommitMeta(sha);
-      return [sha, meta] as const;
-    }),
-  );
-
-  return new Map(entries);
-}
-
-async function getDefaultBranchInfo(
-  event: H3Event,
-  installation: Awaited<ReturnType<typeof useOctokitInstallation>>,
-  owner: string,
-  repo: string,
-) {
-  const {
-    data: { default_branch: defaultBranch },
-  } = await installation.rest.repos.get({
-    owner,
-    repo,
-  });
-
-  const cursorBucket = useCursorsBucket(
-    event as Parameters<typeof useCursorsBucket>[0],
-  );
-  const cursor = await cursorBucket.getItem(
-    `${owner}:${repo}:${defaultBranch}`,
-  );
-  return {
-    defaultBranch,
-    pinnedSha: cursor?.sha ?? null,
-  };
-}
-
-function buildPackageInfo(
-  origin: string,
-  owner: string,
-  repo: string,
-  sha: string,
-  packageName: string,
-  onNpm: boolean,
-) {
-  const installUrl = generatePublishUrl(
-    "sha",
-    origin,
-    packageName,
-    { owner, repo, sha, ref: sha },
-    false,
-  );
-  return {
-    name: packageName,
-    installUrl,
-    installCommand: `npm i ${installUrl}`,
-    isOnNpm: onNpm,
-  };
-}
 
 export default defineEventHandler(async (event) => {
   try {
@@ -251,9 +96,7 @@ export default defineEventHandler(async (event) => {
     const hasNextPage = start + perPage < totalCount;
     const nextCursor = hasNextPage ? String(page + 1) : null;
     const totalPages = Math.max(1, Math.ceil(totalCount / perPage));
-    const origin = import.meta.dev
-      ? getRequestURL(event).origin
-      : "https://pkg.pr.new";
+    const origin = getPublicOrigin(event);
     const commitMetadata = await getCommitMetadata(
       installation,
       query.owner,
@@ -265,18 +108,7 @@ export default defineEventHandler(async (event) => {
     for (const row of pageItems) {
       for (const name of row.packages) uniquePackages.add(name);
     }
-    const npmCheckResults = await Promise.all(
-      [...uniquePackages].map(async (name) => {
-        try {
-          return [name, await isPackageOnNpm(name)] as const;
-        } catch {
-          return [name, false] as const;
-        }
-      }),
-    );
-    const packagesOnNpm = new Set<string>(
-      npmCheckResults.filter(([, ok]) => ok).map(([name]) => name),
-    );
+    const packagesOnNpm = await checkPackagesOnNpm(uniquePackages);
 
     setHeader(
       event,
@@ -291,7 +123,7 @@ export default defineEventHandler(async (event) => {
         id: `releases-target-${query.owner}-${query.repo}`,
         history: {
           nodes: pageItems.map((row) => {
-            const abbreviatedOid = row.sha.slice(0, 7);
+            const abbreviatedOid = abbreviateCommitHash(row.sha);
             const sortedPackages = [...row.packages].sort();
             const meta = commitMetadata.get(row.sha);
             const commitTitle = meta?.message ?? null;
@@ -311,10 +143,13 @@ export default defineEventHandler(async (event) => {
               oid: row.sha,
               abbreviatedOid,
               message: commitTitle ?? row.sha,
+              fullMessage: meta?.fullMessage ?? null,
               unverified: !commitTitle,
               pinned,
               branch: pinned ? defaultBranch : (meta?.branch ?? null),
-              authoredDate: new Date(row.uploadedAt).toISOString(),
+              author: meta?.author ?? null,
+              authoredDate:
+                meta?.authoredDate ?? new Date(row.uploadedAt).toISOString(),
               url: `https://github.com/${query.owner}/${query.repo}/commit/${row.sha}`,
               statusCheckRollup: {
                 id: `status-${row.sha}`,
