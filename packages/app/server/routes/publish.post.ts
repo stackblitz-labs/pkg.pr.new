@@ -286,143 +286,154 @@ export default eventHandler(async (event) => {
       }
     }
 
-    await workflowsBucket.removeItem(key);
-
     const urls = packagesWithoutPrefix.map((packageName) =>
       generatePublishUrl("sha", origin, packageName, workflowData, compact),
     );
 
-    const installation = await useOctokitInstallation(
-      event,
-      workflowData.owner,
-      workflowData.repo,
-    );
+    let commentId: number | undefined;
 
-    const checkName = "Continuous Releases";
-    const {
-      data: { check_runs },
-    } = await installation.request(
-      "GET /repos/{owner}/{repo}/commits/{ref}/check-runs",
-      {
-        check_name: checkName,
-        owner: workflowData.owner,
-        repo: workflowData.repo,
-        ref: workflowData.sha,
-        app_id: Number(appId),
-      },
-    );
+    try {
+      const installation = await useOctokitInstallation(
+        event,
+        workflowData.owner,
+        workflowData.repo,
+      );
 
-    let checkRunUrl = check_runs[0]?.html_url ?? "";
-
-    if (check_runs.length === 0) {
+      const checkName = "Continuous Releases";
       const {
-        data: { html_url },
-      } = await installation.request("POST /repos/{owner}/{repo}/check-runs", {
-        name: checkName,
-        owner: workflowData.owner,
-        repo: workflowData.repo,
-        head_sha: workflowData.sha,
-        output: {
-          title: "Successful",
-          summary: "Published successfully.",
-          text: generateCommitPublishMessage(
+        data: { check_runs },
+      } = await installation.request(
+        "GET /repos/{owner}/{repo}/commits/{ref}/check-runs",
+        {
+          check_name: checkName,
+          owner: workflowData.owner,
+          repo: workflowData.repo,
+          ref: workflowData.sha,
+          app_id: Number(appId),
+        },
+      );
+
+      let checkRunUrl = check_runs[0]?.html_url ?? "";
+
+      if (check_runs.length === 0) {
+        const {
+          data: { html_url },
+        } = await installation.request(
+          "POST /repos/{owner}/{repo}/check-runs",
+          {
+            name: checkName,
+            owner: workflowData.owner,
+            repo: workflowData.repo,
+            head_sha: workflowData.sha,
+            output: {
+              title: "Successful",
+              summary: "Published successfully.",
+              text: generateCommitPublishMessage(
+                origin,
+                templatesHtmlMap,
+                packagesWithoutPrefix,
+                workflowData,
+                compact,
+                packageManager,
+                isBinPackage,
+                commentWithDev,
+              ),
+            },
+            conclusion: "success",
+          },
+        );
+        checkRunUrl = html_url!;
+      }
+
+      if (
+        isPullRequest(workflowData.ref) &&
+        (await getPullRequestState(installation, workflowData)) === "open"
+      ) {
+        let prevComment: OctokitComponents["schemas"]["issue-comment"];
+
+        await installation.paginate(
+          "GET /repos/{owner}/{repo}/issues/{issue_number}/comments",
+          {
+            owner: workflowData.owner,
+            repo: workflowData.repo,
+            issue_number: Number(workflowData.ref),
+          },
+          ({ data }, done) => {
+            for (const c of data) {
+              if (c.performed_via_github_app?.id === Number(appId)) {
+                prevComment = c;
+                done();
+                break;
+              }
+            }
+            return [];
+          },
+        );
+
+        if (comment !== "off") {
+          const {
+            data: { permissions },
+          } = await installation.request(
+            "GET /repos/{owner}/{repo}/installation",
+            {
+              owner: workflowData.owner,
+              repo: workflowData.repo,
+            },
+          );
+
+          const body = generatePullRequestPublishMessage(
             origin,
             templatesHtmlMap,
             packagesWithoutPrefix,
             workflowData,
             compact,
+            onlyTemplates,
+            checkRunUrl,
             packageManager,
+            commentWithSha || comment !== "update" ? "sha" : "ref",
             isBinPackage,
             commentWithDev,
-          ),
-        },
-        conclusion: "success",
-      });
-      checkRunUrl = html_url!;
-    }
+            builtFrom,
+          );
 
-    let commentId: number | undefined;
-
-    if (
-      isPullRequest(workflowData.ref) &&
-      (await getPullRequestState(installation, workflowData)) === "open"
-    ) {
-      let prevComment: OctokitComponents["schemas"]["issue-comment"];
-
-      await installation.paginate(
-        "GET /repos/{owner}/{repo}/issues/{issue_number}/comments",
-        {
-          owner: workflowData.owner,
-          repo: workflowData.repo,
-          issue_number: Number(workflowData.ref),
-        },
-        ({ data }, done) => {
-          for (const c of data) {
-            if (c.performed_via_github_app?.id === Number(appId)) {
-              prevComment = c;
-              done();
-              break;
+          try {
+            if (comment === "update" && prevComment!) {
+              const { data } = await installation.request(
+                "PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}",
+                {
+                  owner: workflowData.owner,
+                  repo: workflowData.repo,
+                  comment_id: prevComment.id,
+                  body,
+                },
+              );
+              commentId = data.id;
+            } else {
+              const { data } = await installation.request(
+                "POST /repos/{owner}/{repo}/issues/{issue_number}/comments",
+                {
+                  owner: workflowData.owner,
+                  repo: workflowData.repo,
+                  issue_number: Number(workflowData.ref),
+                  body,
+                },
+              );
+              commentId = data.id;
             }
-          }
-          return [];
-        },
-      );
-
-      if (comment !== "off") {
-        const {
-          data: { permissions },
-        } = await installation.request(
-          "GET /repos/{owner}/{repo}/installation",
-          {
-            owner: workflowData.owner,
-            repo: workflowData.repo,
-          },
-        );
-
-        const body = generatePullRequestPublishMessage(
-          origin,
-          templatesHtmlMap,
-          packagesWithoutPrefix,
-          workflowData,
-          compact,
-          onlyTemplates,
-          checkRunUrl,
-          packageManager,
-          commentWithSha || comment !== "update" ? "sha" : "ref",
-          isBinPackage,
-          commentWithDev,
-          builtFrom,
-        );
-
-        try {
-          if (comment === "update" && prevComment!) {
-            const { data } = await installation.request(
-              "PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}",
-              {
-                owner: workflowData.owner,
-                repo: workflowData.repo,
-                comment_id: prevComment.id,
-                body,
-              },
+          } catch (error) {
+            console.error(
+              "failed to create/update comment",
+              error,
+              permissions,
             );
-            commentId = data.id;
-          } else {
-            const { data } = await installation.request(
-              "POST /repos/{owner}/{repo}/issues/{issue_number}/comments",
-              {
-                owner: workflowData.owner,
-                repo: workflowData.repo,
-                issue_number: Number(workflowData.ref),
-                body,
-              },
-            );
-            commentId = data.id;
           }
-        } catch (error) {
-          console.error("failed to create/update comment", error, permissions);
         }
       }
+    } catch (error) {
+      console.error("failed to publish GitHub notifications", error);
     }
+
+    await workflowsBucket.removeItem(key);
 
     event.waitUntil(
       iterateAndDelete(event, usePackagesBucket.base, lastPackageKey!),
