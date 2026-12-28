@@ -10,15 +10,15 @@ This is a pnpm workspace. Use `pnpm`, not npm or yarn. The package manager is pi
 
 ## Layout
 
-| Path | Role |
-| --- | --- |
-| `packages/app` | Nuxt UI + Nitro server. Package name: `app`. |
-| `packages/cli` | Published CLI `pkg-pr-new`. Package name: `pkg-pr-new`. Bin loads `packages/cli/dist/index.js`. |
-| `packages/utils` | Shared `@pkg-pr-new/utils` (TypeScript source, no build). |
-| `playgrounds/` | Dogfood packages used by e2e and CI publish. `private-playground` is private and must be skipped. |
-| `templates/` | StackBlitz template fixtures for `--template`. |
-| `script/release.ts` | CLI version bump / tag helper (`pnpm release`). |
-| `.whitelist` | Repos allowed larger payloads and multipart uploads. Runtime reads `main/.whitelist` from GitHub, so local edits do nothing until merged. |
+| Path                | Role                                                                                                                                      |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/app`      | Nuxt UI + Nitro server. Package name: `app`.                                                                                              |
+| `packages/cli`      | Published CLI `pkg-pr-new`. Package name: `pkg-pr-new`. Bin loads `packages/cli/dist/index.js`.                                           |
+| `packages/utils`    | Shared `@pkg-pr-new/utils` (TypeScript source, no build).                                                                                 |
+| `playgrounds/`      | Dogfood packages used by e2e and CI publish. `private-playground` is private and must be skipped.                                         |
+| `templates/`        | StackBlitz template fixtures for `--template`.                                                                                            |
+| `script/release.ts` | CLI version bump / tag helper (`pnpm release`).                                                                                           |
+| `.whitelist`        | Repos allowed larger payloads and multipart uploads. Runtime reads `main/.whitelist` from GitHub, so local edits do nothing until merged. |
 
 Filter with the package names above: `pnpm --filter=app`, `pnpm --filter=pkg-pr-new`.
 
